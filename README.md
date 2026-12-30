@@ -16,8 +16,13 @@
 
 ## 已验证硬件
 
-- **开发板**：双 USB-C 口 `ESP32-S3`（QFN56 rev v0.2，8MB Octal PSRAM，16MB Flash，240MHz CPU，CH343 UART 串口）
+- **开发板**：`ESP32-S3-WROOM-1`（`N16R8`，双 USB-C 口，QFN56 rev v0.2，8MB Octal PSRAM，16MB Flash，240MHz CPU，CH343 UART 串口）
 - **打印机**：`FX DocuPrint P225 db`（USB ID `0550:0189`，`CMD: PJL,HBP`）
+
+<p align="center">
+  <img src="docs/images/esp32s3-wroom-1.png" alt="ESP32-S3-WROOM-1 双 USB-C 开发板示意图" width="320" />
+</p>
+<p align="center"><sub>ESP32-S3-WROOM-1（N16R8，双 USB-C 口）开发板外观与接口示意图</sub></p>
 
 ## 协议支持与真机实测状态
 
