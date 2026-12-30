@@ -1,0 +1,24 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "usb_printer.c"
+        "hbp_encoder.c"
+        "raster_decoder.c"
+        "ipp_server.c"
+        "tcp_print_server.c"
+        "wifi_manager.c"
+        "dns_portal.c"
+        "mdns_service.c"
+        "web_server.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        usb
+        esp_wifi
+        esp_event
+        esp_netif
+        nvs_flash
+        esp_http_server
+        driver
+        lwip
+        mdns
+)
