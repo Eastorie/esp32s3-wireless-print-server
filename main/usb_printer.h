@@ -30,8 +30,10 @@ typedef void (*usb_printer_state_cb_t)(const usb_printer_info_t *info);
 
 esp_err_t usb_printer_init(usb_printer_state_cb_t state_cb);
 bool usb_printer_is_connected(void);
+bool usb_printer_is_ipp_usb(void);
 void usb_printer_get_info(usb_printer_info_t *out_info);
 esp_err_t usb_printer_write(const uint8_t *data, size_t len, uint32_t timeout_ms);
+esp_err_t usb_printer_read(uint8_t *buf, size_t max_len, size_t *out_len, uint32_t timeout_ms);
 esp_err_t usb_printer_print_test_page(const char *hostname, const char *ip_str);
 
 #ifdef __cplusplus

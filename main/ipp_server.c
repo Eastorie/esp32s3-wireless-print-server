@@ -15,6 +15,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "print_spooler.h"
+#include "printer_proto.h"
 #include "raster_decoder.h"
 #include "usb_printer.h"
 #include "wifi_manager.h"
@@ -435,6 +436,18 @@ static void build_printer_attrs(ipp_buf_t *b)
     ib_str(b, IPP_TAG_MIME, "document-format-supported", "image/urf");
     ib_str(b, IPP_TAG_MIME, NULL, "image/pwg-raster");
     ib_str(b, IPP_TAG_MIME, NULL, "application/octet-stream");
+    ib_str(b, IPP_TAG_MIME, NULL, "text/plain");
+    printer_caps_t caps;
+    printer_proto_detect(&printer, &caps);
+    if (caps.has_pdf) {
+        ib_str(b, IPP_TAG_MIME, NULL, "application/pdf");
+    }
+    if (caps.has_ps) {
+        ib_str(b, IPP_TAG_MIME, NULL, "application/postscript");
+    }
+    if (caps.has_pcl) {
+        ib_str(b, IPP_TAG_MIME, NULL, "application/vnd.hp-pcl");
+    }
 
     ib_str(b, IPP_TAG_KEYWORD, "urf-supported", "V1.4");
     ib_str(b, IPP_TAG_KEYWORD, NULL, "W8");
@@ -705,6 +718,11 @@ static void handle_client(int client_fd)
             fmt = RASTER_FMT_URF;
         } else if (strcasecmp(meta.doc_format, "image/pwg-raster") == 0) {
             fmt = RASTER_FMT_PWG;
+        } else if (strcasecmp(meta.doc_format, "application/pdf") == 0 ||
+                   strcasecmp(meta.doc_format, "application/postscript") == 0 ||
+                   strcasecmp(meta.doc_format, "application/vnd.hp-pcl") == 0 ||
+                   strcasecmp(meta.doc_format, "text/plain") == 0) {
+            fmt = RASTER_FMT_RAW;
         }
 
         spool_job_t *sp = print_spooler_begin(job_id, fmt, meta.job_name, meta.copies);

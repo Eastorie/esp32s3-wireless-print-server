@@ -18,6 +18,7 @@
 #define USB_SUBCLASS_PRINTER           0x01
 #define USB_PRINTER_REQ_GET_DEVICE_ID  0x00
 #define USB_BULK_OUT_BUFFER_SIZE       8192
+#define USB_BULK_IN_BUFFER_SIZE        4096
 #define USB_CTRL_TIMEOUT_MS            2000
 #define USB_CLIENT_EVENT_MSG_MAX       8
 
@@ -26,14 +27,17 @@ typedef struct {
     usb_device_handle_t dev_hdl;
     uint8_t dev_addr;
     usb_transfer_t *out_xfer;
+    usb_transfer_t *in_xfer;
     usb_transfer_t *ctrl_xfer;
     SemaphoreHandle_t state_mutex;
     SemaphoreHandle_t io_mutex;
     SemaphoreHandle_t out_done_sem;
+    SemaphoreHandle_t in_done_sem;
     SemaphoreHandle_t ctrl_done_sem;
     usb_printer_info_t info;
     usb_printer_state_cb_t state_cb;
     volatile bool out_in_flight;
+    volatile bool in_in_flight;
     volatile bool ctrl_in_flight;
     volatile bool disconnecting;
 } usb_printer_ctx_t;
@@ -109,6 +113,13 @@ static void out_transfer_cb(usb_transfer_t *transfer)
     (void)transfer;
     s_ctx.out_in_flight = false;
     xSemaphoreGive(s_ctx.out_done_sem);
+}
+
+static void in_transfer_cb(usb_transfer_t *transfer)
+{
+    (void)transfer;
+    s_ctx.in_in_flight = false;
+    xSemaphoreGive(s_ctx.in_done_sem);
 }
 
 static void ctrl_transfer_cb(usb_transfer_t *transfer)
@@ -279,6 +290,9 @@ static void close_printer_device(void)
     if (s_ctx.out_in_flight) {
         xSemaphoreGive(s_ctx.out_done_sem);
     }
+    if (s_ctx.in_in_flight) {
+        xSemaphoreGive(s_ctx.in_done_sem);
+    }
 
     uint8_t iface = 0;
     usb_device_handle_t dev_hdl = NULL;
@@ -293,6 +307,10 @@ static void close_printer_device(void)
     if (s_ctx.out_xfer) {
         usb_host_transfer_free(s_ctx.out_xfer);
         s_ctx.out_xfer = NULL;
+    }
+    if (s_ctx.in_xfer) {
+        usb_host_transfer_free(s_ctx.in_xfer);
+        s_ctx.in_xfer = NULL;
     }
     if (s_ctx.ctrl_xfer) {
         usb_host_transfer_free(s_ctx.ctrl_xfer);
@@ -364,12 +382,17 @@ static void handle_new_device(uint8_t dev_addr)
     }
 
     usb_transfer_t *out_xfer = NULL;
+    usb_transfer_t *in_xfer = NULL;
     usb_transfer_t *ctrl_xfer = NULL;
     if (usb_host_transfer_alloc(USB_BULK_OUT_BUFFER_SIZE, 0, &out_xfer) != ESP_OK ||
-        usb_host_transfer_alloc(sizeof(usb_setup_packet_t) + 512, 0, &ctrl_xfer) != ESP_OK) {
+        usb_host_transfer_alloc(sizeof(usb_setup_packet_t) + 512, 0, &ctrl_xfer) != ESP_OK ||
+        (info.ep_in != 0 && usb_host_transfer_alloc(USB_BULK_IN_BUFFER_SIZE, 0, &in_xfer) != ESP_OK)) {
         ESP_LOGE(TAG, "Failed to allocate USB transfers");
         if (out_xfer) {
             usb_host_transfer_free(out_xfer);
+        }
+        if (in_xfer) {
+            usb_host_transfer_free(in_xfer);
         }
         if (ctrl_xfer) {
             usb_host_transfer_free(ctrl_xfer);
@@ -383,6 +406,7 @@ static void handle_new_device(uint8_t dev_addr)
     s_ctx.dev_hdl = dev_hdl;
     s_ctx.dev_addr = dev_addr;
     s_ctx.out_xfer = out_xfer;
+    s_ctx.in_xfer = in_xfer;
     s_ctx.ctrl_xfer = ctrl_xfer;
     s_ctx.info = info;
     xSemaphoreGive(s_ctx.state_mutex);
@@ -460,8 +484,10 @@ esp_err_t usb_printer_init(usb_printer_state_cb_t state_cb)
     s_ctx.state_mutex = xSemaphoreCreateMutex();
     s_ctx.io_mutex = xSemaphoreCreateMutex();
     s_ctx.out_done_sem = xSemaphoreCreateBinary();
+    s_ctx.in_done_sem = xSemaphoreCreateBinary();
     s_ctx.ctrl_done_sem = xSemaphoreCreateBinary();
-    if (!s_ctx.state_mutex || !s_ctx.io_mutex || !s_ctx.out_done_sem || !s_ctx.ctrl_done_sem) {
+    if (!s_ctx.state_mutex || !s_ctx.io_mutex || !s_ctx.out_done_sem ||
+        !s_ctx.in_done_sem || !s_ctx.ctrl_done_sem) {
         return ESP_ERR_NO_MEM;
     }
 
@@ -513,6 +539,74 @@ void usb_printer_get_info(usb_printer_info_t *out_info)
     xSemaphoreTake(s_ctx.state_mutex, portMAX_DELAY);
     *out_info = s_ctx.info;
     xSemaphoreGive(s_ctx.state_mutex);
+}
+
+bool usb_printer_is_ipp_usb(void)
+{
+    xSemaphoreTake(s_ctx.state_mutex, portMAX_DELAY);
+    bool ok = s_ctx.info.connected && s_ctx.info.protocol == 0x04 &&
+              s_ctx.info.ep_out != 0 && s_ctx.info.ep_in != 0;
+    xSemaphoreGive(s_ctx.state_mutex);
+    return ok;
+}
+
+esp_err_t usb_printer_read(uint8_t *buf, size_t max_len, size_t *out_len, uint32_t timeout_ms)
+{
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (!buf || max_len == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (xSemaphoreTake(s_ctx.io_mutex, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t result = ESP_OK;
+    if (s_ctx.disconnecting || !s_ctx.dev_hdl || !s_ctx.in_xfer ||
+        !s_ctx.info.connected || s_ctx.info.ep_in == 0) {
+        xSemaphoreGive(s_ctx.io_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
+    size_t req_len = (max_len > s_ctx.in_xfer->data_buffer_size)
+                         ? s_ctx.in_xfer->data_buffer_size
+                         : max_len;
+    if (s_ctx.info.ep_out_mps > 0) {
+        size_t mps = s_ctx.info.ep_out_mps;
+        req_len = (req_len / mps) * mps;
+        if (req_len == 0) {
+            req_len = mps;
+        }
+    }
+    s_ctx.in_xfer->device_handle = s_ctx.dev_hdl;
+    s_ctx.in_xfer->bEndpointAddress = s_ctx.info.ep_in;
+    s_ctx.in_xfer->callback = in_transfer_cb;
+    s_ctx.in_xfer->context = NULL;
+    s_ctx.in_xfer->num_bytes = (int)req_len;
+
+    xSemaphoreTake(s_ctx.in_done_sem, 0);
+    s_ctx.in_in_flight = true;
+    esp_err_t err = usb_host_transfer_submit(s_ctx.in_xfer);
+    if (err != ESP_OK) {
+        s_ctx.in_in_flight = false;
+        xSemaphoreGive(s_ctx.io_mutex);
+        return err;
+    }
+    if (xSemaphoreTake(s_ctx.in_done_sem, pdMS_TO_TICKS(timeout_ms)) != pdTRUE) {
+        xSemaphoreGive(s_ctx.io_mutex);
+        return ESP_ERR_TIMEOUT;
+    }
+    if (s_ctx.disconnecting || !s_ctx.info.connected) {
+        result = ESP_ERR_INVALID_STATE;
+    } else if (s_ctx.in_xfer->status != USB_TRANSFER_STATUS_COMPLETED) {
+        result = ESP_FAIL;
+    } else if (out_len) {
+        size_t got = (size_t)s_ctx.in_xfer->actual_num_bytes;
+        if (got > max_len) got = max_len;
+        memcpy(buf, s_ctx.in_xfer->data_buffer, got);
+        *out_len = got;
+    }
+    xSemaphoreGive(s_ctx.io_mutex);
+    return result;
 }
 
 esp_err_t usb_printer_write(const uint8_t *data, size_t len, uint32_t timeout_ms)

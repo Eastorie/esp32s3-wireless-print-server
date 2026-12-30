@@ -9,6 +9,7 @@
 #include "usb_printer.h"
 #include "web_server.h"
 #include "wifi_manager.h"
+#include "wsd_service.h"
 
 #define TAG "app_main"
 
@@ -51,6 +52,7 @@ void app_main(void)
         wifi_manager_get_status(&wifi);
         if (wifi.sta_connected) {
             mdns_service_start(wifi.hostname, APP_TCP_PRINT_PORT, APP_IPP_PORT, APP_HTTP_PORT, wifi.ip);
+            wsd_service_start(APP_HTTP_PORT, APP_IPP_PORT);
             usb_printer_info_t info;
             usb_printer_get_info(&info);
             mdns_service_update_printer(&info);

@@ -3,6 +3,7 @@ idf_component_register(
         "main.c"
         "usb_printer.c"
         "hbp_encoder.c"
+        "printer_proto.c"
         "raster_decoder.c"
         "print_spooler.c"
         "ipp_server.c"
@@ -10,6 +11,7 @@ idf_component_register(
         "wifi_manager.c"
         "dns_portal.c"
         "mdns_service.c"
+        "wsd_service.c"
         "web_server.c"
     INCLUDE_DIRS "."
     REQUIRES

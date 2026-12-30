@@ -14,8 +14,10 @@
 #include "freertos/task.h"
 #include "tcp_print_server.h"
 #include "ipp_server.h"
+#include "printer_proto.h"
 #include "usb_printer.h"
 #include "wifi_manager.h"
+#include "wsd_service.h"
 
 #define TAG "web_srv"
 
@@ -242,6 +244,10 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     uint32_t uptime = (uint32_t)(xTaskGetTickCount() / configTICK_RATE_HZ);
 
     char mfg[96], mdl[96], cmd[192], ssid[64], err_msg[96], ipp_err[96];
+    char protos[128];
+    printer_caps_t caps;
+    printer_proto_detect(&printer, &caps);
+    printer_proto_format_summary(&caps, protos, sizeof(protos));
     json_escape(printer.manufacturer, mfg, sizeof(mfg));
     json_escape(printer.model, mdl, sizeof(mdl));
     json_escape(printer.command_set, cmd, sizeof(cmd));
@@ -249,11 +255,11 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     json_escape(stats.last_error, err_msg, sizeof(err_msg));
     json_escape(ipp.last_error, ipp_err, sizeof(ipp_err));
 
-    char json[1024];
+    char json[1152];
     int len = snprintf(json, sizeof(json),
                        "{\"wifi\":{\"ap\":%s,\"connected\":%s,\"ssid\":\"%s\",\"ip\":\"%s\",\"host\":\"%s\",\"rssi\":%d},"
                        "\"printer\":{\"connected\":%s,\"vid\":\"%04X\",\"pid\":\"%04X\",\"proto\":%u,"
-                       "\"mfg\":\"%s\",\"model\":\"%s\",\"cmd\":\"%s\"},"
+                       "\"mfg\":\"%s\",\"model\":\"%s\",\"cmd\":\"%s\",\"backend\":\"%s\",\"protos\":\"%s\"},"
                        "\"stats\":{\"active\":%s,\"jobs\":%lu,\"bytes\":%llu,\"err\":\"%s\"},"
                        "\"ipp\":{\"active\":%s,\"jobs\":%lu,\"pages\":%lu,\"queued\":%lu,\"qbytes\":%llu,\"bytes\":%llu,\"err\":\"%s\"},"
                        "\"sys\":{\"heap\":%lu,\"psram\":%lu,\"uptime\":%lu}}",
@@ -263,6 +269,8 @@ static esp_err_t status_get_handler(httpd_req_t *req)
                        printer.connected ? "true" : "false",
                        printer.vid, printer.pid, printer.protocol,
                        mfg, mdl, cmd,
+                       printer_proto_backend_name(caps.raster_backend),
+                       protos,
                        stats.job_active ? "true" : "false",
                        (unsigned long)stats.total_jobs,
                        (unsigned long long)stats.total_bytes,
@@ -488,6 +496,51 @@ static esp_err_t portal_redirect_handler(httpd_req_t *req, httpd_err_code_t err)
     return httpd_resp_sendstr(req, "Not Found");
 }
 
+static esp_err_t wsd_metadata_handler(httpd_req_t *req)
+{
+    usb_printer_info_t printer;
+    wifi_status_t wifi;
+    usb_printer_get_info(&printer);
+    wifi_manager_get_status(&wifi);
+
+    char uuid[48];
+    wsd_service_get_uuid(uuid, sizeof(uuid));
+    const char *mfg = printer.connected && printer.manufacturer[0] ? printer.manufacturer : "ESP32-S3";
+    const char *mdl = printer.connected && printer.model[0] ? printer.model : "Wireless Print Server";
+
+    char xml[1280];
+    int len = snprintf(xml, sizeof(xml),
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        "<soap:Envelope xmlns:soap=\"http://www.w3.org/2003/05/soap-envelope\" "
+        "xmlns:wsdp=\"http://schemas.xmlsoap.org/ws/2006/02/devprof\" "
+        "xmlns:wprt=\"http://schemas.microsoft.com/windows/2006/08/wdp/print\" "
+        "xmlns:wsa=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\">"
+        "<soap:Body>"
+        "<wsdp:ThisModel>"
+        "<wsdp:Manufacturer>%s</wsdp:Manufacturer>"
+        "<wsdp:ModelName>%s</wsdp:ModelName>"
+        "</wsdp:ThisModel>"
+        "<wsdp:ThisDevice>"
+        "<wsdp:FriendlyName>%s %s (ESP32)</wsdp:FriendlyName>"
+        "<wsdp:FirmwareVersion>1.1</wsdp:FirmwareVersion>"
+        "<wsdp:SerialNumber>%s</wsdp:SerialNumber>"
+        "</wsdp:ThisDevice>"
+        "<wsdp:Relationship type=\"http://schemas.xmlsoap.org/ws/2006/02/devprof/host\">"
+        "<wsdp:Hosted>"
+        "<wsa:EndpointReference><wsa:Address>ipp://%s:%u/ipp/print</wsa:Address></wsa:EndpointReference>"
+        "<wsdp:Types>wprt:PrintDeviceType</wsdp:Types>"
+        "<wsdp:ServiceId>uri:%s/print</wsdp:ServiceId>"
+        "</wsdp:Hosted>"
+        "</wsdp:Relationship>"
+        "</soap:Body></soap:Envelope>",
+        mfg, mdl, mfg, mdl, uuid,
+        wifi.ip[0] ? wifi.ip : "printer.local",
+        (unsigned)APP_IPP_PORT, uuid);
+
+    httpd_resp_set_type(req, "application/soap+xml; charset=utf-8");
+    return httpd_resp_send(req, xml, len);
+}
+
 esp_err_t web_server_start(uint16_t port)
 {
     if (s_server) {
@@ -497,7 +550,7 @@ esp_err_t web_server_start(uint16_t port)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = port;
     config.stack_size = 8192;
-    config.max_uri_handlers = 12;
+    config.max_uri_handlers = 16;
     config.lru_purge_enable = true;
 
     esp_err_t err = httpd_start(&s_server, &config);
@@ -516,6 +569,8 @@ esp_err_t web_server_start(uint16_t port)
         {.uri = "/api/reboot", .method = HTTP_POST, .handler = reboot_post_handler},
         {.uri = "/setup.ps1", .method = HTTP_GET, .handler = setup_ps1_handler},
         {.uri = "/setup.sh", .method = HTTP_GET, .handler = setup_sh_handler},
+        {.uri = "/wsd", .method = HTTP_GET, .handler = wsd_metadata_handler},
+        {.uri = "/wsd", .method = HTTP_POST, .handler = wsd_metadata_handler},
     };
     for (size_t i = 0; i < sizeof(uris) / sizeof(uris[0]); i++) {
         httpd_register_uri_handler(s_server, &uris[i]);

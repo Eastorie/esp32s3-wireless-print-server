@@ -1,37 +1,60 @@
-# ESP32-S3 无线打印服务器（免驱 AirPrint / IPP + PJL/HBP）
+# ESP32-S3 无线打印服务器（免驱 AirPrint / IPP + 多协议兼容）
 
-基于 **ESP-IDF v5.5.6** 的纯单板 ESP32-S3 USB Host 无线打印服务器。无需树莓派、NAS 或常开电脑，直接把仅支持 `USB` + `PJL,HBP` 协议的有线激光打印机（已实测 **富士施乐 DocuPrint P225 db**）变成支持 **iOS AirPrint / Android Mopria / macOS & Linux 免驱直连** 的无线打印机。
+基于 **ESP-IDF v5.5.6** 的纯单板 ESP32-S3 USB Host 无线打印服务器。无需树莓派、NAS 或常开电脑，直接把有线 USB 打印机（已实测 **富士施乐 DocuPrint P225 db**，`CMD: PJL,HBP`）变成支持 **iOS AirPrint / Android Mopria / macOS / Linux / Windows** 的无线打印机。
 
 ## 功能特点
 
 - **原生免驱打印（AirPrint / IPP）**：内置轻量级 HTTP/1.1 + IPP 1.1/2.0 服务（端口 `631`，路径 `/ipp/print`），支持 `Transfer-Encoding: chunked` 与 `Expect: 100-continue`。
-- **流式光栅解码 + HBP 编码**：边接收边解码 **Apple Raster (`image/urf`)** 与 **PWG Raster (`image/pwg-raster`)**，经 4×4 Bayer 有序抖动转为黑白点阵，再流式编码为 **PJL + Mode 1030（Brother / Fuji Xerox HBP，`brlaser` 兼容）** 分带发往 USB 打印机，低内存占用、无需整页缓存。
-- **手机 / 电脑自动发现（mDNS）**：广播 `_ipp._tcp`、AirPrint 子类型 `_universal._sub._ipp._tcp`、`_pdl-datastream._tcp`（端口 `9100`）及 `_http._tcp`（端口 `80`）。
+- **PSRAM 多页任务队列缓存**：利用板载 8MB Octal PSRAM 以 32KB 分块链表缓存打印任务（总上限 `6MB`，最多 `8` 个任务）；后台任务（Core 1）异步解码出纸并逐块释放内存，手机/电脑发送完即可断开，无需等待出纸完成。
+- **多协议自动识别与多后端编码**：根据 IEEE 1284 `CMD:` 与 USB 接口协议自动识别打印机能力，支持 **HBP (Mode 1030)**、**PCL 5 / PCL 3 Raster (PackBits)**、**ESC/POS 热敏光栅** 三种光栅输出后端，并支持按能力动态通告及直通 `application/pdf`、`application/postscript`、`application/vnd.hp-pcl`、`text/plain`。
+- **IPP-over-USB (`0x04`) 双向通道**：已实现 USB 接口协议 `0x04` 识别与 Bulk IN 读取接口（`usb_printer_read()`），不阻塞 USB Host 事件任务（当前尚未接通完整 HTTP-over-USB 转发与真机联调）。
+- **手机 / 电脑自动发现（mDNS + WS-Discovery）**：通过 mDNS 广播 `_ipp._tcp`、AirPrint 子类型 `_universal._sub._ipp._tcp`、`_pdl-datastream._tcp`（`9100`）、`_http._tcp`（`80`）；新增 UDP `3702` **WS-Discovery** 响应与 `/wsd` DPWS 元数据接口，提升 Windows 自动发现能力。
 - **Raw TCP 9100 透传**：保留兼容模式，支持传统原厂驱动直接走 `9100` 端口打印，具备单任务互斥与 30 秒空闲超时自动释放。
 - **USB Host 打印机热插拔**：自动枚举 USB Printer Class (`0x07`)，通过异步 `GET_DEVICE_ID` 控制传输解析 IEEE 1284 厂商、型号和指令集（`CMD`）。
 - **零接触配网**：首次上电或重连失败时自动开启热点 `ESP32-PrintServer-XXXX` 并启用 Captive Portal 弹窗配网；支持异步非阻塞 Wi-Fi 扫描、去重与按信号强度排序；长按 `BOOT`（`GPIO0`）3 秒可清除配置并重新配网。
-- **内嵌 Web 管理页**：支持查看打印机与网络状态、打印图形化 HBP 测试页（含型号/IP/IPP 地址与棋盘格），以及动态下载 macOS/Linux 免驱脚本（`/setup.sh`）和 Windows TCP 端口脚本（`/setup.ps1`）。
+- **内嵌 Web 管理页**：支持查看打印机与网络状态、当前选用的后端与协议列表（`/api/status` 暴露 `printer.backend` / `printer.protos` 及 `ipp.queued` / `ipp.qbytes`）、SRAM/PSRAM/RSSI/运行时间监控、重启、打印图形化 HBP 测试页，以及下载 `/setup.sh` 和 `/setup.ps1`。
 
 ## 已验证硬件
 
-- **开发板**：双 USB-C 口 `ESP32-S3`（QFN56 rev v0.2，8MB PSRAM，16MB Flash，CH343 UART 串口）
+- **开发板**：双 USB-C 口 `ESP32-S3`（QFN56 rev v0.2，8MB Octal PSRAM，16MB Flash，240MHz CPU，CH343 UART 串口）
 - **打印机**：`FX DocuPrint P225 db`（USB ID `0550:0189`，`CMD: PJL,HBP`）
-- **预期兼容**：同样支持 **Brother / Fuji Xerox PJL + Mode 1030 (`brlaser`)** 协议的其他黑白激光打印机。
+
+## 协议支持与真机实测状态
+
+> **说明**：目前手上仅有 **富士施乐 DocuPrint P225 db (`CMD: PJL,HBP`, `proto=2`)** 一台打印机，因此下列除已标注“已真机实测”外的协议，均因**缺乏对应实体设备**尚未进行真机出纸/联调验证，欢迎拥有对应设备的开发者测试并提交 Issue/PR 反馈。
+
+| 协议 / 功能 | 实现状态 | 真机实测状态 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **IPP 1.1/2.0 / AirPrint (`image/urf`, `image/pwg-raster`)** | 已实现 | ✅ 已真机实测 | 已在 `FX DocuPrint P225 db` + macOS/手机验证发现、属性协商与光栅解码 |
+| **Brother / Fuji Xerox PJL + HBP (Mode 1030)** | 已实现 | ✅ 已真机实测 | 已在 `FX DocuPrint P225 db` 真机打印验证 |
+| **mDNS / AirPrint 广播** | 已实现 | ✅ 已真机实测 | `_ipp._tcp`、`_universal._sub._ipp._tcp`、`_pdl-datastream._tcp`、`_http._tcp` |
+| **Raw TCP `9100` 透传** | 已实现 | ✅ 已真机实测 | 支持原厂驱动直连 `9100` 端口打印 |
+| **WS-Discovery (WSD, UDP `3702` + `/wsd`)** | 已实现 | ⚠️ 仅协议探针验证 | 已通过 UDP `Probe`/`ProbeMatch` 与 HTTP `/wsd` XML 验证，**暂未在真实 Windows 电脑“添加打印机”流程中实测** |
+| **PCL 5 / PCL 3 Raster (`\033*b2M` PackBits + 可选 PJL)** | 已实现 | ❌ 未真机实测 | 手上无支持 PCL 的激光/喷墨打印机，未做真机出纸验证 |
+| **ESC/POS 热敏光栅 (`GS v 0`, 80mm/576 点宽)** | 已实现 | ❌ 未真机实测 | 手上无 ESC/POS 热敏小票机，未做真机出纸与切纸验证 |
+| **PDF / PostScript / PCLXL 直通 (`application/pdf`, `application/postscript`, `application/vnd.hp-pcl`)** | 已实现（识别与动态通告 + 直通） | ❌ 未真机实测 | 手上无支持 PDF/PS/PCLXL 直打的设备，未做真机验证 |
+| **TSPL / ZPL / CPCL 标签协议识别与 RAW 直通** | 已实现（识别与 RAW 直通） | ❌ 未真机实测 | 手上无标签打印机，未做真机验证 |
+| **IPP-over-USB (`0x04`)** | 部分实现（识别 + Bulk IN 通道） | ❌ 未真机实测 | 手上无 `proto=4` USB 打印机；目前仅完成协议识别与 `usb_printer_read()` 底层通道，尚未接通完整 HTTP-over-USB 转发 |
+| **HP ZjStream/XQX、Canon CAPT、Samsung SPL 等私有协议** | 暂未支持 | — | 依赖闭源滤镜或大内存，建议由 Linux/CUPS 宿主机处理 |
+| **IPPS (TLS over IPP)** | 暂未支持 | — | 当前仅提供明文 IPP（端口 `631`） |
 
 ## 目录结构
 
 | 文件 | 说明 |
 | :--- | :--- |
-| `main/main.c` | 应用入口与任务协调（USB Host / Wi-Fi / TCP 9100 / IPP 631 / Web 80 / mDNS） |
-| `main/usb_printer.c` | USB Host Printer Class (`0x07`) 枚举、热插拔、异步 `GET_DEVICE_ID` 与 Bulk OUT 传输 |
+| `main/main.c` | 应用入口与任务协调（USB Host / Wi-Fi / TCP 9100 / IPP 631 / Web 80 / mDNS / WSD） |
+| `main/usb_printer.c` | USB Host Printer Class (`0x07`) 枚举、热插拔、异步 `GET_DEVICE_ID`、Bulk OUT 与 Bulk IN 传输 |
+| `main/printer_proto.c` | IEEE 1284 协议能力识别、PCL 5/3 PackBits 与 ESC/POS (`GS v 0`) 光栅编码器 |
 | `main/hbp_encoder.c` | PJL + Mode 1030 差分压缩光栅编码器与内置 5×7 点阵图形测试页 |
-| `main/raster_decoder.c` | `image/urf`（Apple Raster）与 `image/pwg-raster` 流式 PackBits 解码与抖动 |
-| `main/ipp_server.c` | IPP 1.1/2.0 服务端（`Get-Printer-Attributes` / `Print-Job` / `Create-Job` / `Send-Document` 等） |
+| `main/raster_decoder.c` | `image/urf` / `image/pwg-raster` 流式 PackBits 解码、抖动与多后端路由（HBP / PCL5 / ESC/POS / RAW） |
+| `main/print_spooler.c` | 基于 PSRAM 32KB 分块链表的异步多页打印队列（上限 `6MB` / `8` 任务） |
+| `main/ipp_server.c` | IPP 1.1/2.0 服务端（异步入队、任务状态历史、`document-format-supported` 动态通告） |
 | `main/tcp_print_server.c` | Raw TCP `9100` 打印数据透传服务 |
 | `main/mdns_service.c` | mDNS 广播（`_ipp._tcp`、`_universal._sub._ipp._tcp`、`_pdl-datastream._tcp`、`_http._tcp`） |
+| `main/wsd_service.c` | Windows WS-Discovery (UDP `3702`) 发现响应与设备 UUID 生成 |
 | `main/wifi_manager.c` | STA/AP 配网管理、NVS 持久化、异步扫网与 `BOOT` 长按重置 |
 | `main/dns_portal.c` | 配网热点模式下的 Captive Portal DNS 劫持 |
-| `main/web_server.c` | 内嵌中文配网/状态页与一键配置脚本下载接口 |
+| `main/web_server.c` | 内嵌中文配网/状态页、`/wsd` 元数据 XML 与一键配置脚本下载接口 |
 
 ## 双 USB-C 开发板接线
 
@@ -63,7 +86,7 @@ idf.py -p <PORT> flash monitor
 > sys.argv = [
 >     "esptool.py", "--chip", "esp32s3", "-p", "<PORT>", "-b", "460800",
 >     "--no-stub", "--before", "default_reset", "--after", "hard_reset",
->     "write_flash", "--flash_mode", "dio", "--flash_freq", "80m", "--flash_size", "4MB",
+>     "write_flash", "--flash_mode", "dio", "--flash_freq", "80m", "--flash_size", "16MB",
 >     "0x0", "build/bootloader/bootloader.bin",
 >     "0x8000", "build/partition_table/partition-table.bin",
 >     "0x10000", "build/esp32s3_print_server.bin",

@@ -4,6 +4,7 @@
 #include <string.h>
 #include "esp_log.h"
 #include "hbp_encoder.h"
+#include "printer_proto.h"
 #include "usb_printer.h"
 
 #define TAG "raster_dec"
@@ -31,7 +32,10 @@ struct raster_ctx {
     int copies;
 
     hbp_job_t hbp;
-    bool hbp_ready;
+    pcl_job_t pcl;
+    escpos_job_t escpos;
+    raster_backend_t backend;
+    bool backend_ready;
     uint32_t pages_printed;
 
     /* Header scratch */
@@ -105,6 +109,58 @@ static uint8_t pixel_to_gray(const raster_ctx_t *ctx, const uint8_t *px)
     return 255;
 }
 
+static esp_err_t backend_write_line(raster_ctx_t *ctx, const uint8_t *mono_line, size_t out_bytes)
+{
+    switch (ctx->backend) {
+    case RASTER_BACKEND_PCL5:
+        return pcl_page_write_line(&ctx->pcl, mono_line, out_bytes);
+    case RASTER_BACKEND_ESCPOS:
+        return escpos_page_write_line(&ctx->escpos, mono_line, ctx->out_width_px, out_bytes);
+    case RASTER_BACKEND_HBP:
+    default:
+        return hbp_page_write_line(&ctx->hbp, mono_line, out_bytes);
+    }
+}
+
+static esp_err_t backend_page_end(raster_ctx_t *ctx)
+{
+    switch (ctx->backend) {
+    case RASTER_BACKEND_PCL5:
+        return pcl_page_end(&ctx->pcl);
+    case RASTER_BACKEND_ESCPOS:
+        return escpos_page_end(&ctx->escpos);
+    case RASTER_BACKEND_HBP:
+    default:
+        return hbp_page_end(&ctx->hbp);
+    }
+}
+
+static esp_err_t backend_job_end(raster_ctx_t *ctx)
+{
+    switch (ctx->backend) {
+    case RASTER_BACKEND_PCL5:
+        return pcl_job_end(&ctx->pcl);
+    case RASTER_BACKEND_ESCPOS:
+        return escpos_job_end(&ctx->escpos);
+    case RASTER_BACKEND_HBP:
+    default:
+        return hbp_job_end(&ctx->hbp);
+    }
+}
+
+static bool backend_page_started(const raster_ctx_t *ctx)
+{
+    switch (ctx->backend) {
+    case RASTER_BACKEND_PCL5:
+        return ctx->pcl.page_started;
+    case RASTER_BACKEND_ESCPOS:
+        return ctx->escpos.page_started;
+    case RASTER_BACKEND_HBP:
+    default:
+        return ctx->hbp.page_started;
+    }
+}
+
 static esp_err_t flush_current_line(raster_ctx_t *ctx)
 {
     uint32_t reps = (uint32_t)ctx->line_repeat + 1;
@@ -116,7 +172,7 @@ static esp_err_t flush_current_line(raster_ctx_t *ctx)
     if (ctx->row_all_white) {
         memset(ctx->mono_line, 0, out_bytes);
         for (uint32_t r = 0; r < reps && ctx->rows_done < ctx->height; r++) {
-            esp_err_t err = hbp_page_write_line(&ctx->hbp, ctx->mono_line, out_bytes);
+            esp_err_t err = backend_write_line(ctx, ctx->mono_line, out_bytes);
             if (err != ESP_OK) {
                 return err;
             }
@@ -149,7 +205,7 @@ static esp_err_t flush_current_line(raster_ctx_t *ctx)
             }
         }
 
-        err = hbp_page_write_line(&ctx->hbp, ctx->mono_line, out_bytes);
+        err = backend_write_line(ctx, ctx->mono_line, out_bytes);
         if (err != ESP_OK) {
             return err;
         }
@@ -161,12 +217,30 @@ static esp_err_t flush_current_line(raster_ctx_t *ctx)
 
 static esp_err_t start_page_from_hdr(raster_ctx_t *ctx)
 {
-    if (!ctx->hbp_ready) {
-        esp_err_t err = hbp_job_begin(&ctx->hbp, ctx->job_name);
+    if (!ctx->backend_ready) {
+        usb_printer_info_t info;
+        printer_caps_t caps;
+        usb_printer_get_info(&info);
+        printer_proto_detect(&info, &caps);
+        ctx->backend = caps.raster_backend;
+
+        esp_err_t err;
+        switch (ctx->backend) {
+        case RASTER_BACKEND_PCL5:
+            err = pcl_job_begin(&ctx->pcl, caps.has_pjl, ctx->job_name);
+            break;
+        case RASTER_BACKEND_ESCPOS:
+            err = escpos_job_begin(&ctx->escpos);
+            break;
+        case RASTER_BACKEND_HBP:
+        default:
+            err = hbp_job_begin(&ctx->hbp, ctx->job_name);
+            break;
+        }
         if (err != ESP_OK) {
             return err;
         }
-        ctx->hbp_ready = true;
+        ctx->backend_ready = true;
     }
 
     if (ctx->width == 0 || ctx->height == 0) {
@@ -183,7 +257,7 @@ static esp_err_t start_page_from_hdr(raster_ctx_t *ctx)
     ctx->out_width_px = (target_dpi == 600) ? 4800 : 2400;
     ctx->out_line_bytes = ctx->out_width_px / 8;
 
-    ESP_LOGI(TAG, "Page #%lu: %lux%lu @%lu dpi (bpp=%d cs=%d %s) -> HBP %d dpi (%u bytes/line)",
+    ESP_LOGI(TAG, "Page #%lu: %lux%lu @%lu dpi (bpp=%d cs=%d %s) -> %s %d dpi (%u bytes/line)",
              (unsigned long)(ctx->pages_printed + 1),
              (unsigned long)ctx->width,
              (unsigned long)ctx->height,
@@ -191,6 +265,7 @@ static esp_err_t start_page_from_hdr(raster_ctx_t *ctx)
              ctx->bits_per_pixel,
              ctx->color_space,
              ctx->is_urf ? "URF" : "PWG",
+             printer_proto_backend_name(ctx->backend),
              target_dpi,
              (unsigned)ctx->out_line_bytes);
 
@@ -199,7 +274,15 @@ static esp_err_t start_page_from_hdr(raster_ctx_t *ctx)
     ctx->px_got = 0;
     ctx->line_repeat = 0;
 
-    return hbp_page_begin(&ctx->hbp, target_dpi, "A4", ctx->copies);
+    switch (ctx->backend) {
+    case RASTER_BACKEND_PCL5:
+        return pcl_page_begin(&ctx->pcl, target_dpi, ctx->copies);
+    case RASTER_BACKEND_ESCPOS:
+        return escpos_page_begin(&ctx->escpos);
+    case RASTER_BACKEND_HBP:
+    default:
+        return hbp_page_begin(&ctx->hbp, target_dpi, "A4", ctx->copies);
+    }
 }
 
 static void parse_urf_page_hdr(raster_ctx_t *ctx)
@@ -299,7 +382,7 @@ static esp_err_t finish_line_and_advance(raster_ctx_t *ctx)
     ctx->px_got = 0;
 
     if (ctx->rows_done >= ctx->height) {
-        err = hbp_page_end(&ctx->hbp);
+        err = backend_page_end(ctx);
         if (err != ESP_OK) {
             return err;
         }
@@ -534,16 +617,16 @@ esp_err_t raster_decoder_finish(raster_ctx_t *ctx, uint32_t *out_pages)
         return ESP_OK;
     }
     esp_err_t err = ctx->last_err;
-    if (ctx->hbp_ready) {
-        if (ctx->hbp.page_started && err == ESP_OK) {
-            err = hbp_page_end(&ctx->hbp);
+    if (ctx->backend_ready) {
+        if (backend_page_started(ctx) && err == ESP_OK) {
+            err = backend_page_end(ctx);
             ctx->pages_printed++;
         }
-        esp_err_t end_err = hbp_job_end(&ctx->hbp);
+        esp_err_t end_err = backend_job_end(ctx);
         if (err == ESP_OK) {
             err = end_err;
         }
-        ctx->hbp_ready = false;
+        ctx->backend_ready = false;
     }
     if (out_pages) {
         *out_pages = ctx->pages_printed;
@@ -556,8 +639,8 @@ void raster_decoder_destroy(raster_ctx_t *ctx)
     if (!ctx) {
         return;
     }
-    if (ctx->hbp_ready) {
-        hbp_job_end(&ctx->hbp);
+    if (ctx->backend_ready) {
+        backend_job_end(ctx);
     }
     free(ctx->gray_line);
     free(ctx->mono_line);
