@@ -91,7 +91,16 @@ static void write_repeat(int offset, int count, uint8_t value,
 
 static bool is_all_zeros(const uint8_t *buf, size_t len)
 {
-    for (size_t i = 0; i < len; i++) {
+    size_t i = 0;
+    while (i + sizeof(uint32_t) <= len && (((uintptr_t)(buf + i) & (sizeof(uint32_t) - 1)) == 0)) {
+        uint32_t w;
+        memcpy(&w, buf + i, sizeof(w));
+        if (w != 0) {
+            return false;
+        }
+        i += sizeof(uint32_t);
+    }
+    for (; i < len; i++) {
         if (buf[i] != 0) {
             return false;
         }
@@ -197,14 +206,19 @@ static esp_err_t flush_band(hbp_job_t *job)
 
     char hdr[24];
     int hdr_len = snprintf(hdr, sizeof(hdr), "%uw", (unsigned)(job->band_len + 2));
-    esp_err_t err = write_all(hdr, (size_t)hdr_len);
-    if (err == ESP_OK) {
-        uint8_t meta[2] = {0x00, (uint8_t)job->band_lines};
-        err = write_all(meta, sizeof(meta));
+    if (hdr_len <= 0 || (size_t)hdr_len + 2 > HBP_BAND_HDR_RESERVE) {
+        job->band_len = 0;
+        job->band_lines = 0;
+        return ESP_FAIL;
     }
-    if (err == ESP_OK) {
-        err = write_all(job->band_buf, job->band_len);
-    }
+
+    size_t prefix_len = (size_t)hdr_len + 2;
+    uint8_t *start = job->band_buf - prefix_len;
+    memcpy(start, hdr, (size_t)hdr_len);
+    start[hdr_len] = 0x00;
+    start[hdr_len + 1] = (uint8_t)job->band_lines;
+
+    esp_err_t err = write_all(start, prefix_len + job->band_len);
 
     job->band_len = 0;
     job->band_lines = 0;
@@ -215,9 +229,10 @@ static void hbp_free_buffers(hbp_job_t *job)
 {
     free(job->ref_line);
     free(job->enc_buf);
-    free(job->band_buf);
+    free(job->band_raw);
     job->ref_line = NULL;
     job->enc_buf = NULL;
+    job->band_raw = NULL;
     job->band_buf = NULL;
 }
 
@@ -234,11 +249,12 @@ esp_err_t hbp_job_begin(hbp_job_t *job, const char *job_name)
     job->ref_line = calloc(1, HBP_MAX_LINE_BYTES);
     job->enc_cap = HBP_MAX_LINE_BYTES + 64;
     job->enc_buf = malloc(job->enc_cap);
-    job->band_buf = malloc(HBP_MAX_BAND_BYTES);
-    if (!job->ref_line || !job->enc_buf || !job->band_buf) {
+    job->band_raw = malloc(HBP_BAND_HDR_RESERVE + HBP_MAX_BAND_BYTES);
+    if (!job->ref_line || !job->enc_buf || !job->band_raw) {
         hbp_free_buffers(job);
         return ESP_ERR_NO_MEM;
     }
+    job->band_buf = job->band_raw + HBP_BAND_HDR_RESERVE;
 
     uint8_t zeros[128] = {0};
     esp_err_t err = write_all(zeros, sizeof(zeros));

@@ -11,6 +11,8 @@ extern "C" {
 typedef struct {
     bool running;
     bool job_active;
+    uint32_t queued_jobs;
+    uint64_t queued_bytes;
     uint32_t total_jobs;
     uint32_t total_pages;
     uint64_t total_bytes;

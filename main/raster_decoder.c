@@ -64,6 +64,8 @@ struct raster_ctx {
     /* Decoded grayscale row (0=black, 255=white) & packed 1-bit output row */
     uint8_t *gray_line;
     uint8_t *mono_line;
+    bool row_all_white;
+    bool row_has_gray;
 
     esp_err_t last_err;
 };
@@ -111,25 +113,39 @@ static esp_err_t flush_current_line(raster_ctx_t *ctx)
     uint32_t copy_w = (ctx->width < target_w) ? ctx->width : target_w;
     uint32_t x_off = (ctx->width < target_w) ? ((target_w - ctx->width) / 2) : 0;
 
+    if (ctx->row_all_white) {
+        memset(ctx->mono_line, 0, out_bytes);
+        for (uint32_t r = 0; r < reps && ctx->rows_done < ctx->height; r++) {
+            esp_err_t err = hbp_page_write_line(&ctx->hbp, ctx->mono_line, out_bytes);
+            if (err != ESP_OK) {
+                return err;
+            }
+            ctx->rows_done++;
+        }
+        return ESP_OK;
+    }
+
     esp_err_t err = ESP_OK;
     for (uint32_t r = 0; r < reps && ctx->rows_done < ctx->height; r++) {
-        memset(ctx->mono_line, 0, out_bytes);
-        uint32_t y = ctx->rows_done;
-        const uint8_t *bayer = BAYER4[y & 3];
+        if (r == 0 || ctx->row_has_gray) {
+            memset(ctx->mono_line, 0, out_bytes);
+            uint32_t y = ctx->rows_done;
+            const uint8_t *bayer = BAYER4[y & 3];
 
-        for (uint32_t x = 0; x < copy_w; x++) {
-            uint8_t gray = ctx->gray_line[x];
-            bool black;
-            if (gray < 28) {
-                black = true;
-            } else if (gray > 235) {
-                black = false;
-            } else {
-                black = (gray < bayer[x & 3]);
-            }
-            if (black) {
-                uint32_t ox = x + x_off;
-                ctx->mono_line[ox >> 3] |= (uint8_t)(0x80 >> (ox & 7));
+            for (uint32_t x = 0; x < copy_w; x++) {
+                uint8_t gray = ctx->gray_line[x];
+                bool black;
+                if (gray < 28) {
+                    black = true;
+                } else if (gray > 235) {
+                    black = false;
+                } else {
+                    black = (gray < bayer[x & 3]);
+                }
+                if (black) {
+                    uint32_t ox = x + x_off;
+                    ctx->mono_line[ox >> 3] |= (uint8_t)(0x80 >> (ox & 7));
+                }
             }
         }
 
@@ -306,6 +322,12 @@ static void emit_gray_byte(raster_ctx_t *ctx, uint8_t gray)
 {
     if (ctx->cur_px < ctx->width && ctx->cur_px < MAX_RASTER_WIDTH) {
         ctx->gray_line[ctx->cur_px] = gray;
+        if (gray <= 235) {
+            ctx->row_all_white = false;
+            if (gray >= 28) {
+                ctx->row_has_gray = true;
+            }
+        }
     }
     ctx->cur_px++;
 }
@@ -414,6 +436,8 @@ esp_err_t raster_decoder_feed(raster_ctx_t *ctx, const uint8_t *data, size_t len
             ctx->line_repeat = data[i++];
             ctx->cur_px = 0;
             ctx->px_got = 0;
+            ctx->row_all_white = true;
+            ctx->row_has_gray = false;
             ctx->state = ST_LINE_CODE;
             break;
         }

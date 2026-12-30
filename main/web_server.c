@@ -6,8 +6,10 @@
 #include <string.h>
 #include "app_config.h"
 #include "esp_http_server.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "tcp_print_server.h"
@@ -46,10 +48,13 @@ static const char INDEX_HTML[] =
 "<div class='row'><span>USB ID / 协议</span><span id='p_id'>-</span></div>"
 "<div class='row'><span>指令集 (CMD)</span><span id='p_cmd'>-</span></div>"
 "<div class='row'><span>网络地址</span><span id='w_addr'>-</span></div>"
-"<div class='row'><span>打印统计</span><span id='s_stat'>-</span></div>"
+"<div class='row'><span>IPP 免驱统计</span><span id='i_stat'>-</span></div>"
+"<div class='row'><span>TCP 9100 统计</span><span id='s_stat'>-</span></div>"
+"<div class='row'><span>系统状态</span><span id='sys_stat'>-</span></div>"
 "<button class='pri' onclick='testPage()'>打印测试页</button>"
 "<a class='btn sec' href='/setup.ps1'>下载 Windows 一键脚本</a>"
 "<a class='btn sec' href='/setup.sh'>下载 macOS/Linux 脚本</a>"
+"<button class='sec' onclick='rebootDev()'>重启设备</button>"
 "<div id='action_msg' class='msg'></div></div>"
 "<div class='card'><h2>Wi-Fi 配网</h2>"
 "<button class='sec' onclick='scanWifi()'>扫描附近 Wi-Fi</button>"
@@ -72,7 +77,9 @@ static const char INDEX_HTML[] =
 "document.getElementById('p_cmd').textContent=d.printer.cmd||'-';"
 "document.getElementById('w_addr').textContent=d.wifi.ip+' ('+d.wifi.host+'.local:9100)';"
 "document.getElementById('ipp_addr').textContent='ipp://'+d.wifi.ip+':631/ipp/print';"
+"document.getElementById('i_stat').textContent=d.ipp.jobs+' 任务 / '+d.ipp.pages+' 页 / 队列 '+d.ipp.queued+' ('+Math.round(d.ipp.qbytes/1024)+'KB)'+(d.ipp.active?' · 打印中':'')+(d.ipp.err?' ['+d.ipp.err+']':'');"
 "document.getElementById('s_stat').textContent=d.stats.jobs+' 个任务 / '+d.stats.bytes+' 字节'+(d.stats.active?' (打印中)':'');"
+"document.getElementById('sys_stat').textContent='SRAM '+Math.round(d.sys.heap/1024)+'KB · PSRAM '+Math.round(d.sys.psram/1024)+'KB · RSSI '+d.wifi.rssi+'dBm · '+d.sys.uptime+'s';"
 "if(!document.getElementById('host').value)document.getElementById('host').value=d.wifi.host;"
 "if(!document.getElementById('ssid').value&&d.wifi.ssid)document.getElementById('ssid').value=d.wifi.ssid;"
 "}catch(e){}}"
@@ -98,6 +105,10 @@ static const char INDEX_HTML[] =
 "document.getElementById('wifi_msg').textContent=await r.text();}"
 "async function testPage(){"
 "const r=await fetch('/api/testpage',{method:'POST'});"
+"document.getElementById('action_msg').textContent=await r.text();}"
+"async function rebootDev(){"
+"if(!confirm('确定重启 ESP32-S3 吗？'))return;"
+"const r=await fetch('/api/reboot',{method:'POST'});"
 "document.getElementById('action_msg').textContent=await r.text();}"
 "async function resetWifi(){"
 "if(!confirm('确定清除 Wi-Fi 配置并重新进入热点配网模式吗？'))return;"
@@ -215,35 +226,60 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     wifi_status_t wifi;
     usb_printer_info_t printer;
     tcp_print_stats_t stats;
+    ipp_stats_t ipp;
     wifi_manager_get_status(&wifi);
     usb_printer_get_info(&printer);
     tcp_print_server_get_stats(&stats);
+    ipp_server_get_stats(&ipp);
 
-    char mfg[96], mdl[96], cmd[192], ssid[64], err_msg[96];
+    int rssi = 0;
+    wifi_ap_record_t ap_info;
+    if (wifi.sta_connected && esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+        rssi = ap_info.rssi;
+    }
+    uint32_t free_heap = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    uint32_t free_psram = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    uint32_t uptime = (uint32_t)(xTaskGetTickCount() / configTICK_RATE_HZ);
+
+    char mfg[96], mdl[96], cmd[192], ssid[64], err_msg[96], ipp_err[96];
     json_escape(printer.manufacturer, mfg, sizeof(mfg));
     json_escape(printer.model, mdl, sizeof(mdl));
     json_escape(printer.command_set, cmd, sizeof(cmd));
     json_escape(wifi.ssid, ssid, sizeof(ssid));
     json_escape(stats.last_error, err_msg, sizeof(err_msg));
+    json_escape(ipp.last_error, ipp_err, sizeof(ipp_err));
 
-    char json[768];
+    char json[1024];
     int len = snprintf(json, sizeof(json),
-                       "{\"wifi\":{\"ap\":%s,\"connected\":%s,\"ssid\":\"%s\",\"ip\":\"%s\",\"host\":\"%s\"},"
+                       "{\"wifi\":{\"ap\":%s,\"connected\":%s,\"ssid\":\"%s\",\"ip\":\"%s\",\"host\":\"%s\",\"rssi\":%d},"
                        "\"printer\":{\"connected\":%s,\"vid\":\"%04X\",\"pid\":\"%04X\",\"proto\":%u,"
                        "\"mfg\":\"%s\",\"model\":\"%s\",\"cmd\":\"%s\"},"
-                       "\"stats\":{\"active\":%s,\"jobs\":%lu,\"bytes\":%llu,\"err\":\"%s\"}}",
+                       "\"stats\":{\"active\":%s,\"jobs\":%lu,\"bytes\":%llu,\"err\":\"%s\"},"
+                       "\"ipp\":{\"active\":%s,\"jobs\":%lu,\"pages\":%lu,\"queued\":%lu,\"qbytes\":%llu,\"bytes\":%llu,\"err\":\"%s\"},"
+                       "\"sys\":{\"heap\":%lu,\"psram\":%lu,\"uptime\":%lu}}",
                        wifi.ap_mode ? "true" : "false",
                        wifi.sta_connected ? "true" : "false",
-                       ssid, wifi.ip, wifi.hostname,
+                       ssid, wifi.ip, wifi.hostname, rssi,
                        printer.connected ? "true" : "false",
                        printer.vid, printer.pid, printer.protocol,
                        mfg, mdl, cmd,
                        stats.job_active ? "true" : "false",
                        (unsigned long)stats.total_jobs,
                        (unsigned long long)stats.total_bytes,
-                       err_msg);
+                       err_msg,
+                       ipp.job_active ? "true" : "false",
+                       (unsigned long)ipp.total_jobs,
+                       (unsigned long)ipp.total_pages,
+                       (unsigned long)ipp.queued_jobs,
+                       (unsigned long long)ipp.queued_bytes,
+                       (unsigned long long)ipp.total_bytes,
+                       ipp_err,
+                       (unsigned long)free_heap,
+                       (unsigned long)free_psram,
+                       (unsigned long)uptime);
 
     httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, json, len);
 }
 
@@ -362,6 +398,14 @@ static esp_err_t reset_post_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+static esp_err_t reboot_post_handler(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_sendstr(req, "正在重启 ESP32-S3...");
+    xTaskCreate(delayed_reboot_task, "reboot", 2048, NULL, 1, NULL);
+    return ESP_OK;
+}
+
 static esp_err_t setup_ps1_handler(httpd_req_t *req)
 {
     wifi_status_t wifi;
@@ -378,9 +422,9 @@ static esp_err_t setup_ps1_handler(httpd_req_t *req)
     int len = snprintf(script, sizeof(script),
                        "$ErrorActionPreference = 'Stop'\r\n"
                        "$hostAddr = '%s'\r\n"
-                       "$portName = \"IP_$hostAddr_9100\"\r\n"
+                       "$portName = \"IP_${hostAddr}_9100\"\r\n"
                        "$printerName = '%s'\r\n"
-                       "Write-Host \"Adding TCP/IP 9100 port -> $hostAddr:9100 ...\"\r\n"
+                       "Write-Host \"Adding TCP/IP 9100 port -> ${hostAddr}:9100 ...\"\r\n"
                        "if (-not (Get-PrinterPort -Name $portName -ErrorAction SilentlyContinue)) {\r\n"
                        "    Add-PrinterPort -Name $portName -PrinterHostAddress $hostAddr -PortNumber 9100\r\n"
                        "}\r\n"
@@ -469,6 +513,7 @@ esp_err_t web_server_start(uint16_t port)
         {.uri = "/api/wifi", .method = HTTP_POST, .handler = wifi_post_handler},
         {.uri = "/api/testpage", .method = HTTP_POST, .handler = testpage_post_handler},
         {.uri = "/api/reset", .method = HTTP_POST, .handler = reset_post_handler},
+        {.uri = "/api/reboot", .method = HTTP_POST, .handler = reboot_post_handler},
         {.uri = "/setup.ps1", .method = HTTP_GET, .handler = setup_ps1_handler},
         {.uri = "/setup.sh", .method = HTTP_GET, .handler = setup_sh_handler},
     };

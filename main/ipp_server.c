@@ -14,6 +14,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "print_spooler.h"
 #include "raster_decoder.h"
 #include "usb_printer.h"
 #include "wifi_manager.h"
@@ -58,6 +59,51 @@ static SemaphoreHandle_t s_mutex;
 static ipp_stats_t s_stats;
 static uint32_t s_next_job_id = 1;
 static char s_printer_uuid[48];
+
+#define JOB_HISTORY_SIZE 16
+typedef struct {
+    uint32_t job_id;
+    int state;
+} job_hist_entry_t;
+static job_hist_entry_t s_job_hist[JOB_HISTORY_SIZE];
+
+static void record_job_state(uint32_t job_id, int state)
+{
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    job_hist_entry_t *e = &s_job_hist[job_id % JOB_HISTORY_SIZE];
+    e->job_id = job_id;
+    e->state = state;
+    xSemaphoreGive(s_mutex);
+}
+
+static int lookup_job_state(uint32_t job_id)
+{
+    int state = 9; /* default completed */
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    job_hist_entry_t *e = &s_job_hist[job_id % JOB_HISTORY_SIZE];
+    if (e->job_id == job_id) {
+        state = e->state;
+    }
+    xSemaphoreGive(s_mutex);
+    return state;
+}
+
+static void on_spool_job_state(uint32_t job_id, int ipp_state,
+                               uint32_t pages, uint64_t bytes,
+                               esp_err_t err)
+{
+    record_job_state(job_id, ipp_state);
+    if (ipp_state == 8 || ipp_state == 9) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        s_stats.total_pages += pages;
+        if (ipp_state == 8 && err != ESP_OK) {
+            strncpy(s_stats.last_error, esp_err_to_name(err), sizeof(s_stats.last_error) - 1);
+            s_stats.last_error[sizeof(s_stats.last_error) - 1] = '\0';
+        }
+        xSemaphoreGive(s_mutex);
+    }
+    (void)bytes;
+}
 
 static void set_error(const char *msg)
 {
@@ -365,7 +411,9 @@ static void build_printer_attrs(ipp_buf_t *b)
     ib_int(b, IPP_TAG_ENUM, "printer-state", printer.connected ? 3 : 4); /* 3=idle, 4=stopped */
     ib_str(b, IPP_TAG_KEYWORD, "printer-state-reasons", printer.connected ? "none" : "media-needed");
     ib_bool(b, "printer-is-accepting-jobs", printer.connected);
-    ib_int(b, IPP_TAG_INTEGER, "queued-job-count", 0);
+    spool_stats_t sp;
+    print_spooler_get_stats(&sp);
+    ib_int(b, IPP_TAG_INTEGER, "queued-job-count", sp.queued_jobs + (sp.job_active ? 1u : 0u));
     ib_int(b, IPP_TAG_INTEGER, "printer-up-time", (uint32_t)(xTaskGetTickCount() / configTICK_RATE_HZ));
     ib_str(b, IPP_TAG_CHARSET, "charset-configured", "utf-8");
     ib_str(b, IPP_TAG_CHARSET, "charset-supported", "utf-8");
@@ -414,7 +462,7 @@ static void build_printer_attrs(ipp_buf_t *b)
     ib_str(b, IPP_TAG_KEYWORD, "sides-supported", "one-sided");
     ib_str(b, IPP_TAG_KEYWORD, "compression-supported", "none");
     ib_str(b, IPP_TAG_KEYWORD, "pdl-override-supported", "attempted");
-    ib_str(b, IPP_TAG_KEYWORD, "print-quality-default", "4");
+    ib_int(b, IPP_TAG_ENUM, "print-quality-default", 4);
     ib_int(b, IPP_TAG_ENUM, "print-quality-supported", 4);
     ib_int(b, IPP_TAG_INTEGER, "copies-default", 1);
     ib_range(b, "copies-supported", 1, 99);
@@ -422,7 +470,6 @@ static void build_printer_attrs(ipp_buf_t *b)
     ib_res(b, "printer-resolution-supported", 300, 300);
     ib_res(b, NULL, 600, 600);
     ib_str(b, IPP_TAG_KEYWORD, "printer-kind", "document");
-    ib_str(b, IPP_TAG_KEYWORD, "jpeg-k-octets-supported", "0");
     ib_int(b, IPP_TAG_INTEGER, "media-left-margin-supported", 420);
     ib_int(b, IPP_TAG_INTEGER, "media-right-margin-supported", 420);
     ib_int(b, IPP_TAG_INTEGER, "media-top-margin-supported", 420);
@@ -450,6 +497,7 @@ typedef struct {
     char doc_format[64];
     char job_name[64];
     int copies;
+    uint32_t job_id;
 } ipp_req_meta_t;
 
 static bool parse_ipp_attributes(http_reader_t *r, ipp_req_meta_t *meta)
@@ -507,6 +555,9 @@ static bool parse_ipp_attributes(http_reader_t *r, ipp_req_meta_t *meta)
             if (c >= 1 && c <= 99) {
                 meta->copies = c;
             }
+        } else if (strcmp(cur_name, "job-id") == 0 && vlen == 4) {
+            meta->job_id = ((uint32_t)val[0] << 24) | ((uint32_t)val[1] << 16) |
+                           ((uint32_t)val[2] << 8) | val[3];
         }
     }
 }
@@ -600,6 +651,7 @@ static void handle_client(int client_fd)
 
     case IPP_OP_CREATE_JOB: {
         uint32_t job_id = s_next_job_id++;
+        record_job_state(job_id, 3);
         begin_ipp_response(&out, ver_maj, ver_min, IPP_STATUS_OK, req_id);
         add_job_status_attrs(&out, job_id, 3); /* pending */
         ib_u8(&out, IPP_TAG_END);
@@ -607,12 +659,14 @@ static void handle_client(int client_fd)
         break;
     }
 
-    case IPP_OP_GET_JOB_ATTRIBUTES:
+    case IPP_OP_GET_JOB_ATTRIBUTES: {
+        uint32_t jid = meta.job_id ? meta.job_id : ((s_next_job_id > 1) ? (s_next_job_id - 1) : 1);
         begin_ipp_response(&out, ver_maj, ver_min, IPP_STATUS_OK, req_id);
-        add_job_status_attrs(&out, (s_next_job_id > 1) ? (s_next_job_id - 1) : 1, 9);
+        add_job_status_attrs(&out, jid, lookup_job_state(jid));
         ib_u8(&out, IPP_TAG_END);
         send_http_ipp(client_fd, out.buf, out.len);
         break;
+    }
 
     case IPP_OP_GET_JOBS:
     case IPP_OP_CANCEL_JOB:
@@ -641,10 +695,10 @@ static void handle_client(int client_fd)
                  (long long)r->content_remaining);
 
         xSemaphoreTake(s_mutex, portMAX_DELAY);
-        s_stats.job_active = true;
         s_stats.total_jobs++;
         s_stats.last_error[0] = '\0';
         xSemaphoreGive(s_mutex);
+        record_job_state(job_id, 3); /* pending */
 
         raster_format_t fmt = RASTER_FMT_AUTO;
         if (strcasecmp(meta.doc_format, "image/urf") == 0) {
@@ -653,17 +707,16 @@ static void handle_client(int client_fd)
             fmt = RASTER_FMT_PWG;
         }
 
-        raster_ctx_t *dec = raster_decoder_create(fmt, meta.job_name, meta.copies);
-        uint8_t *io_buf = malloc(2048);
+        spool_job_t *sp = print_spooler_begin(job_id, fmt, meta.job_name, meta.copies);
+        uint8_t *io_buf = malloc(8192);
         esp_err_t job_err = ESP_OK;
         uint64_t bytes = 0;
-        uint32_t pages = 0;
 
-        if (!dec || !io_buf) {
+        if (!sp || !io_buf) {
             job_err = ESP_ERR_NO_MEM;
         } else {
             while (true) {
-                int n = hr_read_body(r, io_buf, 2048);
+                int n = hr_read_body(r, io_buf, 8192);
                 if (n < 0) {
                     ESP_LOGW(TAG, "IPP Job #%lu recv ended/err", (unsigned long)job_id);
                     break;
@@ -672,40 +725,46 @@ static void handle_client(int client_fd)
                     break;
                 }
                 bytes += (uint64_t)n;
-                job_err = raster_decoder_feed(dec, io_buf, (size_t)n);
+                job_err = print_spooler_write(sp, io_buf, (size_t)n);
                 if (job_err != ESP_OK) {
-                    ESP_LOGE(TAG, "IPP Job #%lu decode/write err: %s",
+                    ESP_LOGE(TAG, "IPP Job #%lu spool err: %s",
                              (unsigned long)job_id, esp_err_to_name(job_err));
                     break;
                 }
             }
-            esp_err_t fin_err = raster_decoder_finish(dec, &pages);
             if (job_err == ESP_OK) {
-                job_err = fin_err;
+                job_err = print_spooler_commit(sp);
+                sp = NULL; /* ownership transferred to spool worker */
+            } else {
+                print_spooler_abort(sp);
+                sp = NULL;
             }
         }
 
+        if (sp) {
+            print_spooler_abort(sp);
+        }
         free(io_buf);
-        raster_decoder_destroy(dec);
 
         xSemaphoreTake(s_mutex, portMAX_DELAY);
-        s_stats.job_active = false;
         s_stats.total_bytes += bytes;
-        s_stats.total_pages += pages;
         if (job_err != ESP_OK) {
             strncpy(s_stats.last_error, esp_err_to_name(job_err), sizeof(s_stats.last_error) - 1);
+            s_stats.last_error[sizeof(s_stats.last_error) - 1] = '\0';
         }
         xSemaphoreGive(s_mutex);
 
-        ESP_LOGI(TAG, "IPP Job #%lu finished: %llu bytes, %lu pages, err=%s",
+        if (job_err != ESP_OK) {
+            record_job_state(job_id, 8);
+        }
+        ESP_LOGI(TAG, "IPP Job #%lu spooled: %llu bytes, err=%s",
                  (unsigned long)job_id,
                  (unsigned long long)bytes,
-                 (unsigned long)pages,
                  esp_err_to_name(job_err));
 
         begin_ipp_response(&out, ver_maj, ver_min,
-                           (job_err == ESP_OK) ? IPP_STATUS_OK : IPP_STATUS_BAD_REQ, req_id);
-        add_job_status_attrs(&out, job_id, (job_err == ESP_OK) ? 9 : 8);
+                           (job_err == ESP_OK) ? IPP_STATUS_OK : IPP_STATUS_BUSY, req_id);
+        add_job_status_attrs(&out, job_id, (job_err == ESP_OK) ? 3 : 8);
         ib_u8(&out, IPP_TAG_END);
         send_http_ipp(client_fd, out.buf, out.len);
         break;
@@ -779,6 +838,10 @@ esp_err_t ipp_server_start(uint16_t port)
             return ESP_ERR_NO_MEM;
         }
     }
+    esp_err_t sp_err = print_spooler_init(on_spool_job_state);
+    if (sp_err != ESP_OK) {
+        return sp_err;
+    }
     BaseType_t ok = xTaskCreate(ipp_server_task, "ipp_631", 8192, NULL, 4, NULL);
     return (ok == pdPASS) ? ESP_OK : ESP_ERR_NO_MEM;
 }
@@ -791,4 +854,10 @@ void ipp_server_get_stats(ipp_stats_t *out_stats)
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     *out_stats = s_stats;
     xSemaphoreGive(s_mutex);
+
+    spool_stats_t sp;
+    print_spooler_get_stats(&sp);
+    out_stats->job_active = sp.job_active;
+    out_stats->queued_jobs = sp.queued_jobs;
+    out_stats->queued_bytes = sp.queued_bytes;
 }

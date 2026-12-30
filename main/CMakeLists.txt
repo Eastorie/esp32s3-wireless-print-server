@@ -4,6 +4,7 @@ idf_component_register(
         "usb_printer.c"
         "hbp_encoder.c"
         "raster_decoder.c"
+        "print_spooler.c"
         "ipp_server.c"
         "tcp_print_server.c"
         "wifi_manager.c"

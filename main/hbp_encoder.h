@@ -11,6 +11,7 @@ extern "C" {
 
 #define HBP_MAX_LINE_BYTES   800
 #define HBP_MAX_BAND_BYTES   16350
+#define HBP_BAND_HDR_RESERVE 24
 #define HBP_LINES_PER_BAND   64
 
 typedef struct {
@@ -23,6 +24,7 @@ typedef struct {
     uint8_t *ref_line;
     uint8_t *enc_buf;
     size_t enc_cap;
+    uint8_t *band_raw;
     uint8_t *band_buf;
     size_t band_len;
     int band_lines;
