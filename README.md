@@ -20,9 +20,9 @@
 - **打印机**：`FX DocuPrint P225 db`（USB ID `0550:0189`，`CMD: PJL,HBP`）
 
 <p align="center">
-  <img src="docs/images/esp32s3-wroom-1.png" alt="ESP32-S3-WROOM-1 双 USB-C 开发板示意图" width="320" />
+  <img src="docs/images/esp32s3-wroom-1.png" alt="ESP32-S3-WROOM-1 双 USB-C 开发板实物参考图" width="320" />
 </p>
-<p align="center"><sub>ESP32-S3-WROOM-1（N16R8，双 USB-C 口）开发板外观与接口示意图</sub></p>
+<p align="center"><sub>ESP32-S3-WROOM-1（N16R8，双 USB-C 口）开发板实物参考图</sub></p>
 
 ## 协议支持与真机实测状态
 
@@ -68,6 +68,8 @@
 3. **5V VBUS 供电**：确保开发板 OTG 口能向外输出 `5V`（部分开发板需要短接 `OTG`/`5V` 焊盘或打开开关）。
 
 ## 构建与烧录
+
+如果不想自己搭编译环境，可直接到 [GitHub Releases](https://github.com/Eastorie/esp32s3-wireless-print-server/releases) 下载编译好的固件（含 `0x0` 单文件合并固件 `esp32s3_print_server-v1.0.0-merged.bin` 与分立固件）。
 
 需要 **ESP-IDF v5.5.x**（已验证 `v5.5.6`，`espressif/mdns` 依赖会通过 `main/idf_component.yml` 自动拉取）。
 
